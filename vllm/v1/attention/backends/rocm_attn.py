@@ -3,6 +3,7 @@
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
 from dataclasses import dataclass, replace
+import os
 from typing import ClassVar
 
 import torch
@@ -69,6 +70,25 @@ class RocmAttentionMetadata:
     # DFlash drafting sets this to False via CommonAttentionMetadata.
     causal: bool = True
 
+    # Query rows of every request when they are all equal (else 0).
+    uniform_q: int = 0
+    num_reqs: int = 0
+    # (query_start_loc, seq_lens) as host lists when every row is a prefill chunk
+    prefill_rows: tuple[list[int], list[int]] | None = None
+
+
+_FA_PREFILL = os.environ.get("VLLM_RIPPLE_FA_PREFILL", "0") == "1"
+_FA_PREFILL_MIN_Q = 64  # decode / verify rows are shorter; their host lengths may be optimistic
+
+
+def _prefill_rows(cm: CommonAttentionMetadata) -> tuple[list[int], list[int]] | None:
+    if not _FA_PREFILL or cm.seq_lens_cpu_upper_bound is None:
+        return None
+    qsl = cm.query_start_loc_cpu[: cm.num_reqs + 1]
+    if cm.num_reqs == 0 or int((qsl[1:] - qsl[:-1]).min()) < _FA_PREFILL_MIN_Q:
+        return None
+    return qsl.tolist(), cm.seq_lens_cpu_upper_bound[: cm.num_reqs].tolist()
+
 
 class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
@@ -130,6 +150,11 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
             block_table=block_table_tensor,
             slot_mapping=slot_mapping,
             causal=common_attn_metadata.causal,
+            uniform_q=max_query_len
+            if num_actual_tokens == max_query_len * common_attn_metadata.num_reqs
+            else 0,
+            num_reqs=common_attn_metadata.num_reqs,
+            prefill_rows=_prefill_rows(common_attn_metadata),
         )
         return attn_metadata
 

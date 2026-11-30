@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
+import os
 from typing import ClassVar
 
 import torch
@@ -111,7 +112,7 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
 
     @classmethod
     def supports_non_causal(cls) -> bool:
-        return False
+        return True
 
     @classmethod
     def supports_kv_connector(cls) -> bool:
@@ -214,6 +215,116 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         self._use_shuffle_kv = (
             self._shuffle_kv_layout and self.attn_type != AttentionType.ENCODER_DECODER
         )
+        self._mono = self._mono_eligible()
+        self._fa_prefill = (
+            os.environ.get("VLLM_RIPPLE_FA_PREFILL", "0") == "1"
+            and self.attn_type == AttentionType.DECODER
+            and self.sliding_window in (None, (-1, -1))
+            and self.alibi_slopes is None
+            and self.sinks is None
+            and not self.logits_soft_cap
+            and not is_quantized_kv_cache(self.kv_cache_dtype)
+            and not self._shuffle_kv_layout
+        )
+
+    def _mono_eligible(self) -> bool:
+        """Ripple's FlyDSL verify attention for full-attention layers."""
+        if os.environ.get("VLLM_RIPPLE_MONO_ATTN", "0") != "1":
+            return False
+        from vllm.models.ricursive.amd.mono.kernels import attn_full
+
+        vllm_config = get_current_vllm_config_or_none()
+        ok = (
+            self.attn_type == AttentionType.DECODER
+            and self.sliding_window in (None, (-1, -1))
+            and self.alibi_slopes is None
+            and self.sinks is None
+            and not self.logits_soft_cap
+            and not is_quantized_kv_cache(self.kv_cache_dtype)
+            and not self._shuffle_kv_layout
+            and attn_full.eligible(
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_size,
+                attn_full.BS,
+                vllm_config.model_config.dtype if vllm_config else None,
+            )
+        )
+        if ok:
+            attn_full.reserve(torch.device("cuda", torch.cuda.current_device()))
+            logger.info_once("Ripple FlyDSL verify attention enabled for full layers")
+        return ok
+
+    def _mono_forward(self, query, kv_cache, attn_metadata, output) -> bool:
+        from vllm.models.ricursive.amd.mono.kernels import attn_full
+
+        nr = attn_metadata.num_reqs
+        if not (
+            attn_metadata.uniform_q == 16
+            and 0 < nr <= attn_full.max_nr()
+            and query.dtype == torch.bfloat16
+            and query.shape[0] >= 16 * nr
+            and query.stride(0) == self.num_heads * self.head_size
+            and query.stride(-1) == 1
+            and output.stride(0) == self.num_heads * self.head_size
+            and kv_cache.dim() == 4
+            and kv_cache.shape[1:] == (self.num_kv_heads, 64, 2 * self.head_size)
+            and kv_cache.stride()[1:] == (64 * 2 * self.head_size, 2 * self.head_size, 1)
+            and attn_metadata.block_table.dtype == torch.int32
+            and attn_metadata.block_table.stride(-1) == 1
+        ):
+            return False
+        attn_full.run(
+            query,
+            kv_cache,
+            attn_metadata.block_table,
+            attn_metadata.seq_lens,
+            output,
+            self.scale,
+            nr,
+            attn_metadata.causal,
+        )
+        return True
+
+    def _fa_prefill_forward(self, query, key_cache, value_cache, attn_metadata, output) -> bool:
+        """Full causal layers on all-prefill batches: per request, gather its K / V blocks into
+        contiguous [tokens, kv heads, 128] and run aiter's FMHA (paged FMHA needs blocks of 128)."""
+        rows = attn_metadata.prefill_rows
+        if (
+            rows is None
+            or not self._fa_prefill
+            or not attn_metadata.causal
+            or query.dtype != torch.bfloat16
+            or key_cache.dtype != torch.bfloat16
+        ):
+            return False
+        import aiter
+
+        qsl, sls = rows
+        bs = key_cache.shape[1]
+        bt = attn_metadata.block_table
+        dev = query.device
+        for r in range(len(sls)):
+            q0, q1, L = qsl[r], qsl[r + 1], sls[r]
+            nb = -(-L // bs)
+            ids = bt[r, :nb]
+            kc = key_cache[ids].view(nb * bs, self.num_kv_heads, self.head_size)
+            vc = value_cache[ids].view(nb * bs, self.num_kv_heads, self.head_size)
+            cu = torch.tensor([0, q1 - q0, 0, L], dtype=torch.int32).to(dev, non_blocking=True)
+            aiter.flash_attn_varlen_func(
+                query[q0:q1],
+                kc,
+                vc,
+                cu[0:2],
+                cu[2:4],
+                q1 - q0,
+                L,
+                softmax_scale=self.scale,
+                causal=True,
+                window_size=(-1, -1, 0),
+                out=output[q0:q1].view(q1 - q0, self.num_heads, self.head_size),
+            )
+        return True
 
     def _split_kv_cache(
         self, kv_cache: torch.Tensor
@@ -314,7 +425,13 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
 
-        if attn_metadata.causal:
+        if self._mono and self._mono_forward(query, kv_cache, attn_metadata, output):
+            pass
+        elif self._fa_prefill and self._fa_prefill_forward(
+            query[:num_actual_tokens], key_cache, value_cache, attn_metadata, output
+        ):
+            pass
+        elif attn_metadata.causal:
             self.unified_attention(
                 q=query[:num_actual_tokens],
                 k=key_cache,
