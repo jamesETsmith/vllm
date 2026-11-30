@@ -718,6 +718,7 @@ class EngineCore:
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
         iteration_details = self._untimed_iteration_details(scheduler_output)
+        self._bench_log_step(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
@@ -733,6 +734,33 @@ class EngineCore:
     def _wait_for_output(self, future: Future[Any]) -> Any:
         """Block until a step's model output is ready."""
         return future.result()
+
+    def _bench_log_step(self, scheduler_output: SchedulerOutput) -> None:
+        """With VLLM_BENCH_STEP_LOG=1, print one line per finished step in
+        SGLang's prefill-log format (bench_engine_steps.py --server-log), with
+        the step's spec-decode rows for the fixed-batch decode client."""
+        if os.environ.get("VLLM_BENCH_STEP_LOG") != "1":
+            return
+        tokens = scheduler_output.total_num_scheduled_tokens
+        if tokens == 0:
+            return
+        now = time.time()
+        prev = getattr(self, "_bench_prev_step_end", None)
+        self._bench_prev_step_end = now
+        rate = 0.0 if prev is None else tokens / (now - prev)
+        rank = self.vllm_config.parallel_config.data_parallel_rank
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+        spec = scheduler_output.scheduled_spec_decode_tokens
+        print(
+            f"[{stamp}.{int(now % 1 * 1e6):06d} DP{rank}] Prefill batch, "
+            f"#new-token: {tokens}, #replay-token: 0, "
+            f"#reqs: {len(scheduler_output.num_scheduled_tokens)}, "
+            f"#spec-reqs: {len(spec)}, "
+            f"#spec-tokens: {sum(len(v) for v in spec.values())}, "
+            f"input throughput (token/s): {rate:.2f}, "
+            f"rids: {','.join(scheduler_output.num_scheduled_tokens)}",
+            flush=True,
+        )
 
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,
@@ -830,6 +858,7 @@ class EngineCore:
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
         iteration_details = self._untimed_iteration_details(scheduler_output)
+        self._bench_log_step(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
