@@ -4632,7 +4632,49 @@ class rocm_aiter_ops:
         With VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA, the calls the FlyDSL
         kernel supports (bf16 q, fp8_ds_mla, no scales/sink/extra) run there.
         """
+        from vllm.platforms.rocm import on_gfx1250
+
         assert (o is None) != (out_mxfp8 is None)
+        if (
+            on_gfx1250()
+            and kv_buffer.ndim == 3
+            and kv_buffer.dtype == torch.uint8
+            and kv_buffer.shape[-1] == 656
+            and (kv_lora_rank, qk_rope_head_dim) == (512, 64)
+        ):
+            from vllm.v1.attention.ops.gfx1250_fp8_sparse_mla import forward
+
+            if (
+                o is None
+                or dot_precision not in (None, "bf16")
+                or any(
+                    x is not None
+                    for x in (
+                        q_scale,
+                        kv_scale,
+                        attn_sink,
+                        extra_kv_buffer,
+                        extra_kv_indptr,
+                        extra_kv_indices,
+                        inv_rope_positions,
+                        inv_rope_cos_sin_cache,
+                        out_mxfp8,
+                    )
+                )
+            ):
+                raise NotImplementedError(
+                    "unsupported gfx1250 packed sparse MLA options"
+                )
+            return forward(
+                q,
+                kv_buffer,
+                o,
+                sm_scale,
+                kv_indptr,
+                kv_indices,
+                return_lse=return_lse,
+            )
+
         fp8_q = q.dtype == FP8_DTYPE
         if dot_precision is None:
             dot_precision = "fp8" if fp8_q else "bf16"
