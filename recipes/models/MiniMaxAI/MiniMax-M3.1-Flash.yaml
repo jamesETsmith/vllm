@@ -2,9 +2,9 @@ meta:
   title: "MiniMax-M3.1-Flash"
   slug: "minimax-m3.1-flash"
   provider: "MiniMax"
-  description: "MiniMax M3.1-Flash vision-language MoE (~428B total / 23B active) with MSA sparse attention throughout and a built-in DSpark draft; quantization-aware trained, MXFP8 dense layers and NVFP4 experts. Served TP4 on NVIDIA Blackwell or AMD MI355X, prefill/decode disaggregated as TP4 + TP4 on MI355X or DEP2 + DEP4 on GB200/GB300, and TP8 on NVIDIA Hopper."
+  description: "MiniMax M3.1-Flash vision-language MoE (~428B total / 23B active) with MSA sparse attention throughout and a built-in DSpark draft; quantization-aware trained, MXFP8 dense layers and NVFP4 experts. Served TP4 on NVIDIA Blackwell or AMD MI355X, prefill/decode disaggregated as TP4 + TP4 on MI355X or DEP2 + DEP4 on GB200/GB300, and TP8 on NVIDIA Hopper. The guide includes a text-only smoke-tested fallback for four AMD MI300As."
   date_added: 2026-10-23
-  date_updated: 2026-12-09
+  date_updated: 2026-12-17
   tasks:
     - text
     - multimodal
@@ -2106,7 +2106,8 @@ guide: |
 
   ## Prerequisites
 
-  - **AMD:** MI355X (gfx950), ROCm 7.2+, TP4.
+  - **AMD:** MI355X (gfx950), ROCm 7.2+, TP4; for four MI300As (gfx942),
+    use the separate [manual fallback](#single-node-tp4-amd-mi300a-gfx942).
   - **NVIDIA Blackwell:** GB200, GB300, B200 or B300, TP4; NVFP4 MoE runs
     natively on the FP4 tensor cores.
   - **NVIDIA Rubin (preview):** VR200, TP4, with the
@@ -2192,6 +2193,85 @@ guide: |
     --dbo-decode-token-threshold 32768 \
     --disable-hybrid-kv-cache-manager
   ```
+
+  ### Single node (TP4, AMD MI300A gfx942)
+
+  This manual fallback is separate from the MI355X/Quark commands. The
+  published MI355X path uses gfx950-only NVFP4 indexer and sparse-prefill
+  kernels. This path uses BF16 for the main KV cache (`auto` follows the
+  checkpoint's BF16 compute dtype) and the indexer's K cache. It uses Triton
+  sparse attention and indexing, emulates the MXFP8 dense layers, and
+  re-quantizes the original NVFP4 experts to MXFP4 at load time for the
+  emulated MoE backend.
+
+  Smoke-tested on **four MI300As** (about 94 GiB visible per device), with one
+  eager, text-only TP4 engine, a 4,096-token context and no DSpark. The
+  command builder has no MI300A profile; do not select MI300X or MI325X as a
+  substitute. Neither was tested with this recipe.
+
+  With the Hugging Face CLI installed, stage the official checkpoint on a
+  local filesystem with space for about 253 GB of model files. The smoke
+  run used lazy safetensors reads on local ext4, not a network filesystem.
+
+  ```bash
+  MODEL=MiniMaxAI/MiniMax-M3.1-Flash
+  REVISION=ce7f4df87d2e05262f5775f373dac4772f134041
+  HF_CACHE_ROOT="${HF_CACHE_ROOT:-$HOME/.cache/minimax-m31-flash}"
+  HF_HOME="$HF_CACHE_ROOT" hf download "$MODEL" --revision "$REVISION"
+  ```
+
+  In the same shell, set `M31_TRITON_CACHE` to the absolute path of a writable
+  cache directory. The passing run reused a warm Triton cache from a prior
+  attempt with this pinned image and gfx942 configuration and used a
+  900-second engine RPC timeout. If starting with an empty directory, keep
+  it across retries; an empty-cache run has not been validated. The image
+  has no Docker entrypoint, so the launch explicitly sets `--entrypoint vllm`
+  and supplies `serve` before the model ID.
+
+  ```bash
+  IMAGE=vllm/vllm-openai-rocm@sha256:ae8681212aa5291d8c27f06e90016435e3fca144a68fd5c439231f6475f74569
+  docker run --rm --init \
+    --device=/dev/kfd --device=/dev/dri \
+    --security-opt seccomp=unconfined --group-add video --ipc=host \
+    -p 127.0.0.1:18031:8000 \
+    --mount "type=bind,src=$HF_CACHE_ROOT,dst=/weights,readonly" \
+    --mount "type=bind,src=${M31_TRITON_CACHE:?set the Triton cache path},dst=/triton-cache" \
+    -e HF_HOME=/weights -e HF_HUB_OFFLINE=1 -e HF_MODULES_CACHE=/tmp/hf-modules \
+    -e TRITON_CACHE_DIR=/triton-cache -e VLLM_NO_USAGE_STATS=1 \
+    -e ROCR_VISIBLE_DEVICES=0,1,2,3 \
+    -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=900 \
+    -e VLLM_ROCM_USE_AITER=0 \
+    -e VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0 \
+    -e VLLM_ROCM_USE_AITER_MOE=0 \
+    --entrypoint vllm "$IMAGE" serve "$MODEL" \
+    --revision "$REVISION" --served-model-name "$MODEL" \
+    --block-size 128 --disable-hybrid-kv-cache-manager --tensor-parallel-size 4 \
+    --tool-call-parser minimax_m3 --enable-auto-tool-choice \
+    --reasoning-parser minimax_m3 \
+    --kv-cache-dtype auto --attention-config '{"indexer_kv_dtype":"bf16"}' \
+    --moe-backend emulation --quantization-config.moe mxfp4 \
+    --max-model-len 4096 --max-num-batched-tokens 4096 --max-num-seqs 4 \
+    --enforce-eager --language-model-only --safetensors-load-strategy lazy
+  ```
+
+  Once `/health` is ready, run a chat from another shell. The first request
+  took several minutes in the smoke run; the client allowed 1,200 seconds.
+
+  ```bash
+  curl --fail-with-body --max-time 1200 http://127.0.0.1:18031/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{
+      "model": "MiniMaxAI/MiniMax-M3.1-Flash",
+      "messages": [{"role":"user","content":"What is 2 + 2? Reply with only the integer."}],
+      "temperature": 0,
+      "max_tokens": 512
+    }'
+  ```
+
+  The real-weight run returned HTTP 200 and `4` for this chat, and HTTP 200
+  and `ORCHID` for a 2,521-token prompt that tested recall beyond the
+  2,048-token sparse window. These are smoke results, not a GSM8K accuracy
+  result or a performance benchmark.
 
   ### Single node (TP4, NVIDIA GB200)
 
