@@ -1,0 +1,14 @@
+gfx,cu_num,M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle,libtype,solidx,splitK,us,kernelName,err_ratio,tflops,bw
+gfx950,256,32,40,5632,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,29,8,0,flydsl_hgemm_abf16_wbf16_bf16_t16x16x128x6_ks8_w1x1x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,136,5632,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2401,8,0,flydsl_hgemm_abf16_wbf16_bf16_t32x32x64x6_ks8_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,1024,5632,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2054,8,0,flydsl_hgemm_abf16_wbf16_bf16_t32x32x64x7_ks8_w2x1x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,1536,5632,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2689,8,0,flydsl_hgemm_abf16_wbf16_bf16_t32x64x128x4_ks8_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,1792,5632,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2689,8,0,flydsl_hgemm_abf16_wbf16_bf16_t32x64x128x4_ks8_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,2560,5632,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,2323,6,0,flydsl_hgemm_abf16_wbf16_bf16_t32x64x128x3_ks6_w2x4x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,5632,640,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,166,1,0,flydsl_hgemm_abf16_wbf16_bf16_t16x32x64x9_ks1_w1x2x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,5632,1536,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,1053,1,0,flydsl_hgemm_abf16_wbf16_bf16_t32x32x128x4_ks1_w1x2x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,5632,1792,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,1053,1,0,flydsl_hgemm_abf16_wbf16_bf16_t32x32x128x4_ks1_w1x2x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,5632,2048,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,202,1,0,flydsl_hgemm_abf16_wbf16_bf16_t16x32x128x6_ks1_w1x2x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,5632,2816,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,139,1,0,flydsl_hgemm_abf16_wbf16_bf16_t16x32x128x6_ks1_w1x1x2_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,5632,5632,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,1660,2,0,flydsl_hgemm_abf16_wbf16_bf16_t32x64x128x4_ks2_w1x4x1_bias0_ktail0_gm0_pft_gfx950,0,0,0
+gfx950,256,32,7680,5632,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,1461,4,0,flydsl_hgemm_abf16_wbf16_bf16_t32x128x128x3_ks4_w2x4x1_bias0_ktail0_gm0_pft_gfx950,0,0,0

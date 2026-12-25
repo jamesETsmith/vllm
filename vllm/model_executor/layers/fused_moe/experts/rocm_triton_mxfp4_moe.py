@@ -6,6 +6,7 @@ import torch
 
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -18,7 +19,8 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-    mxfp8_e4m3_quantize,
+    MXFP8_BLOCK_SIZE,
+    MXFP8_VALUE_DTYPE,
 )
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -29,6 +31,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
+logger = init_logger(__name__)
+
 
 @triton.jit(do_not_specialize=["NUM_ROUTES"])
 def _expert_gemm(
@@ -37,6 +41,7 @@ def _expert_gemm(
     W,
     W_SCALE,
     OUT,
+    OUT_SCALE,
     SORTED_IDS,
     EXPERT_IDS,
     NUM_PADDED,
@@ -49,6 +54,7 @@ def _expert_gemm(
     K: tl.constexpr,
     A_DIV: tl.constexpr,
     APPLY_WEIGHTS: tl.constexpr,
+    QUANTIZE_A: tl.constexpr,
     CLAMP_SCALE: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
@@ -76,11 +82,22 @@ def _expert_gemm(
             live[:, None] & (ka[None, :] < K),
             other=0,
         )
-        a_s = tl.load(
-            A_SCALE + ar[:, None] * STRIDE_ASM + ks[None, :] * STRIDE_ASK,
-            live[:, None] & (ks[None, :] < K // 32),
-            other=127,
-        )
+        if QUANTIZE_A:
+            blocks = tl.reshape(a.to(tl.float32), (BM, BK // 32, 32))
+            amax = tl.maximum(
+                tl.max(tl.abs(blocks), axis=2), 1.1754943508222875e-38
+            )
+            a_s = tl.ceil(tl.log2(amax / 448.0)) + 127.0
+            a_s = tl.minimum(tl.maximum(a_s, 0.0), 254.0)
+            blocks *= tl.exp2(127.0 - a_s)[:, :, None]
+            a = tl.reshape(blocks, (BM, BK)).to(tl.float8e4nv)
+            a_s = a_s.to(tl.uint8)
+        else:
+            a_s = tl.load(
+                A_SCALE + ar[:, None] * STRIDE_ASM + ks[None, :] * STRIDE_ASK,
+                live[:, None] & (ks[None, :] < K // 32),
+                other=127,
+            )
         w = tl.load(
             W + wr[:, None] * (K // 2) + kw[None, :],
             (n[:, None] < N) & (kw[None, :] < K // 2),
@@ -97,14 +114,35 @@ def _expert_gemm(
         p = tl.load(ROUTE_WEIGHTS + r, live, other=0.0)
         route = tl.load(ROUTE_IDS + r, live, other=-1)
         acc = tl.where(route[:, None] >= 0, acc * p[:, None], 0.0)
+        tl.store(
+            OUT + r[:, None] * N + n[None, :],
+            acc,
+            live[:, None] & (n[None, :] < N),
+        )
     else:
         # Preserve both BF16 rounding points of the eager activation.
         gate = acc.to(tl.bfloat16).to(tl.float32)
         clamped = CLAMP_SCALE * tl.extra.hip.libdevice.tanh(gate / CLAMP_SCALE)
         clamped = clamped.to(tl.bfloat16).to(tl.float32)
         positive = tl.where(clamped < 0.0, 0.0, clamped)
-        acc = positive * positive
-    tl.store(OUT + r[:, None] * N + n[None, :], acc, live[:, None] & (n[None, :] < N))
+        acc = (positive * positive).to(tl.bfloat16).to(tl.float32)
+        blocks = tl.reshape(acc, (BM, BN // 32, 32))
+        amax = tl.maximum(tl.max(tl.abs(blocks), axis=2), 1.1754943508222875e-38)
+        sb = tl.ceil(tl.log2(amax / 448.0)) + 127.0
+        sb = tl.minimum(tl.maximum(sb, 0.0), 254.0)
+        blocks *= tl.exp2(127.0 - sb)[:, :, None]
+        acc = tl.reshape(blocks, (BM, BN))
+        tl.store(
+            OUT + r[:, None] * N + n[None, :],
+            acc.to(OUT.dtype.element_ty),
+            live[:, None] & (n[None, :] < N),
+        )
+        scale_n = pn * (BN // 32) + tl.arange(0, BN // 32)
+        tl.store(
+            OUT_SCALE + r[:, None] * (N // 32) + scale_n[None, :],
+            sb.to(tl.uint8),
+            live[:, None] & (scale_n[None, :] < N // 32),
+        )
 
 
 @triton.jit
@@ -179,27 +217,28 @@ def fused_mxfp4_experts(
         topk_ids.clamp_min(0), block_m, num_experts, pad_sorted_ids=True
     )
 
-    def gemm(a, w, scale, out, a_div, apply_weights):
-        q, a_scale = mxfp8_e4m3_quantize(a.contiguous())
+    def gemm(a, a_scale, w, scale, out, out_scale, a_div, apply_weights, quantize_a):
         n, k = out.size(1), a.size(1)
-        block_n, block_k = 64, 128
+        block_n, block_k = (128 if quantize_a else 64), 128
         _expert_gemm[(expert_ids.numel(), triton.cdiv(n, block_n))](
-            q.view(torch.uint8),
-            a_scale.view(torch.uint8),
+            a if quantize_a else a.view(torch.uint8),
+            None if quantize_a else a_scale.view(torch.uint8),
             w,
             scale,
             out,
+            out_scale,
             sorted_ids,
             expert_ids,
             num_padded,
             topk_ids,
             topk_weights,
             routes,
-            *a_scale.stride(),
+            *(a_scale.stride() if a_scale is not None else (0, 0)),
             n,
             k,
             a_div,
             apply_weights,
+            quantize_a,
             None if apply_weights else clamp_scale,
             block_m,
             block_n,
@@ -207,11 +246,22 @@ def fused_mxfp4_experts(
             num_warps=4,
         )
 
-    act = workspace13.view(routes, intermediate)
-    gemm(x, w1, s1, act, topk, False)
+    logger.info_once(
+        "AMD MXFP4 MoE fuses input MXFP8 quantization into GEMM1 "
+        "with direct scratch handoff."
+    )
+    # Reduction may overwrite this scratch only after GEMM2 has consumed it.
+    scratch = workspace13.view(torch.uint8).reshape(-1)
+    act_size = routes * intermediate
+    scale_size = routes * (intermediate // MXFP8_BLOCK_SIZE)
+    act_q = scratch[:act_size].view(MXFP8_VALUE_DTYPE).view(routes, intermediate)
+    act_scale = scratch[act_size : act_size + scale_size].view(
+        routes, intermediate // MXFP8_BLOCK_SIZE
+    )
+    gemm(x.contiguous(), None, w1, s1, act_q, act_scale, topk, False, True)
     # Keep GEMM2 rows separate from the final output, which can alias workspace13.
     down = workspace2.view(torch.float32)
-    gemm(act, w2, s2, down, 1, True)
+    gemm(act_q, act_scale, w2, s2, down, None, 1, True, False)
     block_h = 64
     block_r = triton.next_power_of_2(topk)
     _reduce_expert_output[(tokens, triton.cdiv(hidden, block_h))](

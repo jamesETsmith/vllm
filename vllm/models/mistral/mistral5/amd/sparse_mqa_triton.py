@@ -4,6 +4,7 @@
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     GROUP_SIZE,
@@ -11,6 +12,8 @@ from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
 )
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 from vllm.utils.platform_utils import num_compute_units
+
+logger = init_logger(__name__)
 
 _BLOCK_H = 16
 _BLOCK_N = 32
@@ -20,27 +23,20 @@ _LN2 = tl.constexpr(LOGE2)
 
 
 @triton.jit
-def _read_half(cache, scale_ptr, row, cols, valid, V: tl.constexpr, FP8: tl.constexpr):
+def _read_half(cache, row, cols, valid, V: tl.constexpr):
     part = _D if V else 0
     addr = cache + row[:, None] + part + cols[None, :]
-    if FP8:
-        x = (
-            tl.load(addr, valid[:, None], 0)
-            .to(tl.float8e4nv, bitcast=True)
-            .to(tl.float32)
-        )
-        scale = tl.load(
-            scale_ptr.to(tl.pointer_type(tl.float32))
-            + row[:, None] // 4
-            + (2 * _D) // 4
-            + (part + cols[None, :]) // _GROUP,
-            valid[:, None],
-            0.0,
-        )
-        result = (x * scale).to(tl.bfloat16)
-    else:
-        result = tl.load(addr, valid[:, None], 0)
-    return result
+    return tl.load(addr, valid[:, None], 0)
+
+
+@triton.jit
+def _read_fp8_group(cache, row, cols, valid, part: tl.constexpr):
+    addr = cache + row[:, None] + part + cols[None, :]
+    return (
+        tl.load(addr, valid[:, None], 0)
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.bfloat16)
+    )
 
 
 @triton.jit
@@ -74,14 +70,39 @@ def _sparse_mqa(
     split = tl.program_id(2)
     head_mask = heads < num_heads
     cols = tl.arange(0, _D)
-    query = tl.load(
-        q + token * q_token_stride + heads[:, None] * q_head_stride + cols[None, :],
-        head_mask[:, None],
-        0,
-    )
+    group_cols = tl.arange(0, _GROUP)
+    if FP8:
+        query0 = tl.load(
+            q
+            + token * q_token_stride
+            + heads[:, None] * q_head_stride
+            + group_cols[None, :],
+            head_mask[:, None],
+            0,
+        )
+        query1 = tl.load(
+            q
+            + token * q_token_stride
+            + heads[:, None] * q_head_stride
+            + _GROUP
+            + group_cols[None, :],
+            head_mask[:, None],
+            0,
+        )
+        acc0 = tl.full((BLOCK_H, _GROUP), 0, tl.float32)
+        acc1 = tl.full((BLOCK_H, _GROUP), 0, tl.float32)
+    else:
+        query = tl.load(
+            q
+            + token * q_token_stride
+            + heads[:, None] * q_head_stride
+            + cols[None, :],
+            head_mask[:, None],
+            0,
+        )
+        acc = tl.full((BLOCK_H, _D), 0, tl.float32)
     max_logit = tl.full((BLOCK_H,), -float("inf"), tl.float32)
     total = tl.full((BLOCK_H,), 0, tl.float32)
-    acc = tl.full((BLOCK_H, _D), 0, tl.float32)
     chunk = tl.cdiv(topk, SPLITS * BLOCK_N) * BLOCK_N
     lo = split * chunk
     hi = tl.minimum(lo + chunk, topk)
@@ -92,22 +113,53 @@ def _sparse_mqa(
         rows = tl.load(indices + token * index_stride + offs, offs < hi, -1)
         valid = (rows >= 0) & (rows < num_rows)
         row = rows.to(tl.int64) * row_stride
-        k = _read_half(cache, scale_ptr, row, cols, valid, False, FP8)
-        logits = tl.dot(query, tl.trans(k)) * scale_log2
+        if FP8:
+            scales = (
+                scale_ptr.to(tl.pointer_type(tl.float32))
+                + row // 4
+                + (2 * _D) // 4
+            )
+            sk0 = tl.load(scales, valid, 0.0)
+            sk1 = tl.load(scales + 1, valid, 0.0)
+            sv0 = tl.load(scales + 2, valid, 0.0)
+            sv1 = tl.load(scales + 3, valid, 0.0)
+            k0 = _read_fp8_group(cache, row, group_cols, valid, 0)
+            k1 = _read_fp8_group(cache, row, group_cols, valid, _GROUP)
+            logits = (
+                tl.dot(query0, tl.trans(k0)) * sk0[None, :]
+                + tl.dot(query1, tl.trans(k1)) * sk1[None, :]
+            ) * scale_log2
+        else:
+            k = _read_half(cache, row, cols, valid, False)
+            logits = tl.dot(query, tl.trans(k)) * scale_log2
         mask = head_mask[:, None] & valid[None, :]
         logits = tl.where(mask, logits, -float("inf"))
         next_max = tl.maximum(max_logit, tl.max(logits, 1))
         safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
         rescale = tl.exp2(max_logit - safe_max)
         probs = tl.where(mask, tl.exp2(logits - safe_max[:, None]), 0.0)
-        v = _read_half(cache, scale_ptr, row, cols, valid, True, FP8)
-        acc = acc * rescale[:, None] + tl.dot(probs.to(tl.bfloat16), v)
+        if FP8:
+            v0 = _read_fp8_group(cache, row, group_cols, valid, 2 * _GROUP)
+            v1 = _read_fp8_group(cache, row, group_cols, valid, 3 * _GROUP)
+            acc0 = acc0 * rescale[:, None] + tl.dot(
+                (probs * sv0[None, :]).to(tl.bfloat16), v0
+            )
+            acc1 = acc1 * rescale[:, None] + tl.dot(
+                (probs * sv1[None, :]).to(tl.bfloat16), v1
+            )
+        else:
+            v = _read_half(cache, row, cols, valid, True)
+            acc = acc * rescale[:, None] + tl.dot(probs.to(tl.bfloat16), v)
         total = total * rescale + tl.sum(probs, 1)
         max_logit = next_max
 
     nonempty = total > 0
     denom = tl.where(nonempty, total, 1.0)
-    norm = acc / denom[:, None]
+    if FP8:
+        norm0 = acc0 / denom[:, None]
+        norm1 = acc1 / denom[:, None]
+    else:
+        norm = acc / denom[:, None]
     lse = (max_logit + tl.log2(denom)) * _LN2
     max_logit *= _LN2
     if SPLITS == 1:
@@ -117,7 +169,17 @@ def _sparse_mqa(
     else:
         scalar_dst = (token * num_heads + heads) * SPLITS + split
         dst = scalar_dst[:, None] * _D
-    tl.store(out + dst + cols[None, :], norm, head_mask[:, None])
+    if FP8:
+        tl.store(
+            out + dst + group_cols[None, :], norm0, head_mask[:, None]
+        )
+        tl.store(
+            out + dst + _GROUP + group_cols[None, :],
+            norm1,
+            head_mask[:, None],
+        )
+    else:
+        tl.store(out + dst + cols[None, :], norm, head_mask[:, None])
     tl.store(lse_out + scalar_dst, lse, head_mask)
     tl.store(max_out + scalar_dst, max_logit, head_mask)
 
@@ -200,6 +262,8 @@ def _run_sparse_mqa(
             (tokens, heads, num_splits), dtype=torch.float32, device=q.device
         )
         dst_max = torch.empty_like(dst_lse)
+    if fp8:
+        logger.info_once("AMD sparse MQA uses scale-factored direct FP8 dots.")
     _sparse_mqa[(tokens, groups, num_splits)](
         q,
         kv,
