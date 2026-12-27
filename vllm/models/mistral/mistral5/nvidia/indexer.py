@@ -80,7 +80,10 @@ def _max_prefill_buffer_size(
 
 
 def _padded_indexer_num_heads(num_heads: int) -> int:
-    """Pad indexer Q head count up to DeepGEMM's supported MQA-logits counts."""
+    """Pad indexer Q head count up to supported MQA-logits counts."""
+    if current_platform.is_rocm():
+        # gfx942 FlyDSL fp8_mqa_logits requires num_heads % MFMA_M (16) == 0.
+        return ((num_heads + 15) // 16) * 16
     if not is_deep_gemm_supported():
         return num_heads
     return next(
