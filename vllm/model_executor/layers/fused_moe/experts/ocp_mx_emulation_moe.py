@@ -160,8 +160,12 @@ class OCP_MXQuantizationEmulationTritonExperts(TritonExperts):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        if not has_quark():
-            return False, "kernel requires amd-quark package"
+        # Weight-only MXFP4 can run through the fused on-the-fly Triton path
+        # below without Quark: packed weights and E8M0 scales are consumed
+        # directly by the GEMV/GEMM kernels. Activation-quantized emulation
+        # still relies on Quark's fake-quantization support.
+        if activation_key is not None and not has_quark():
+            return False, "activation emulation requires amd-quark package"
 
         return TritonExperts.is_supported_config(
             cls=cls,

@@ -4537,6 +4537,58 @@ def enable_rocm_aiter(monkeypatch: pytest.MonkeyPatch):
     rocm_aiter_ops.refresh_env_variables()
 
 
+def test_weight_only_emulation_does_not_require_quark(monkeypatch: pytest.MonkeyPatch):
+    """The fused W4A16 fallback consumes packed weights without Quark."""
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEActivationFormat,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.experts import ocp_mx_emulation_moe
+    from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
+        OCP_MXQuantizationEmulationTritonExperts,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+        kMxfp4Static,
+    )
+
+    monkeypatch.setattr(ocp_mx_emulation_moe, "has_quark", lambda: False)
+    config = FusedMoEConfig(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=128,
+        num_local_experts=8,
+        num_logical_experts=8,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.CLAMPED_RELU2_NO_MUL,
+        activation_clamped_relu2_limit=16.0,
+        in_dtype=torch.bfloat16,
+        device="cuda:0",
+        routing_method=RoutingMethodType.Renormalize,
+    )
+    supported, reason = OCP_MXQuantizationEmulationTritonExperts.is_supported_config(
+        OCP_MXQuantizationEmulationTritonExperts,
+        config,
+        kMxfp4Static,
+        None,
+        FusedMoEActivationFormat.Standard,
+    )
+    assert supported, reason
+    supported, reason = OCP_MXQuantizationEmulationTritonExperts.is_supported_config(
+        OCP_MXQuantizationEmulationTritonExperts,
+        config,
+        kMxfp4Static,
+        kMxfp4Dynamic,
+        FusedMoEActivationFormat.Standard,
+    )
+    assert not supported
+    assert reason == "activation emulation requires amd-quark package"
+
+
 @pytest.mark.skipif(
     not (ROCM_GFX942 and is_aiter_found_and_supported()),
     reason="aiter W4A16 experts need gfx942 with aiter",
