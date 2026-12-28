@@ -15,7 +15,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     RoutingMethodType,
 )
-from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
+from vllm.model_executor.layers.fused_moe.moe_output import (
+    permuted_moe_output,
+    route_major_moe_output,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -696,7 +699,39 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
         w2_bias: torch.Tensor | None,
         activation_key: QuantKey | None,
     ) -> mk.Mxfp4MoEWeights:
-        # `apply` reads the checkpoint layout as transposed views.
+        moe_config = getattr(layer, "moe_config", None)
+        if (
+            moe_config is not None
+            and moe_config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+        ):
+            from aiter import dtypes
+            from aiter.ops.shuffle import shuffle_scale, shuffle_weight
+
+            # The FlyDSL A16W4 kernels consume N-major (16, 16) preshuffled
+            # weights and flattened E8M0 scale rows. Mistral 5's GEMM1 is
+            # non-gated, so unlike SwiGLU there is only one N=intermediate half.
+            w13_weight = shuffle_weight(
+                w13_weight.view(dtypes.fp4x2),
+                layout=(16, 16),
+                is_guinterleave=False,
+            ).view(torch.uint8)
+            w2_weight = shuffle_weight(
+                w2_weight.view(dtypes.fp4x2),
+                layout=(16, 16),
+                is_guinterleave=False,
+            ).view(torch.uint8)
+            w13_weight_scale = shuffle_scale(
+                w13_weight_scale.view(dtypes.fp8_e8m0).reshape(
+                    -1, w13_weight_scale.shape[-1]
+                ),
+                is_guinterleave=False,
+            ).view(torch.uint8)
+            w2_weight_scale = shuffle_scale(
+                w2_weight_scale.view(dtypes.fp8_e8m0).reshape(
+                    -1, w2_weight_scale.shape[-1]
+                ),
+                is_guinterleave=False,
+            ).view(torch.uint8)
         return (
             w13_weight,
             w2_weight,
@@ -715,7 +750,14 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
         # Round both GEMM inputs to MXFP8 values when the experts were trained
         # against MXFP8 activations.
         self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
+        self.use_flydsl_clamped_relu2 = (
+            moe_config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+        )
         self._identity_expert_map: torch.Tensor | None = None
+        # Keep graph-captured moe_sorting outputs alive. They are allocated by
+        # AITER rather than vLLM's workspace manager; releasing them lets the
+        # caching allocator recycle addresses still referenced by the graph.
+        self._flydsl_routing_buffers: tuple[torch.Tensor, ...] | None = None
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -774,7 +816,16 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        # aiter allocates the GEMM outputs.
+        if activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+            # moe_sorting emits one sentinel block per expert plus enough
+            # blocks for every route. GEMM1 writes expert-sorted activations;
+            # GEMM2 writes one route-major row for deterministic finalization.
+            block_m = 32
+            sorted_rows = (
+                local_num_experts + (M * topk + block_m - 1) // block_m
+            ) * block_m
+            return (sorted_rows, N), (M * topk, K), (M, K)
+        # The Triton fallback allocates GEMM1; workspace2 holds its activation.
         return (0, 0), (M * topk, self.adjust_N_for_activation(N, activation)), (M, K)
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
@@ -813,6 +864,22 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
             raise NotImplementedError(
                 "AiterW4A16Experts does not apply router weights on the input."
             )
+        if (
+            activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+            and expert_map is None
+            and self.use_flydsl_clamped_relu2
+        ):
+            self._apply_flydsl_clamped_relu2(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                workspace13,
+                workspace2,
+            )
+            return
         from aiter.ops.triton.moe.moe_op_gemm_a16w4 import moe_gemm_a16w4
 
         from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
@@ -884,3 +951,105 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
             ),
             output,
         )
+
+    def _apply_flydsl_clamped_relu2(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+    ) -> None:
+        from aiter.fused_moe import moe_sorting
+        from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+            flydsl_a16w4_gemm1,
+            flydsl_a16w4_gemm2,
+        )
+
+        num_tokens, topk = topk_ids.shape
+        num_experts = w1.shape[0]
+        hidden = hidden_states.shape[1]
+        intermediate = self.moe_config.intermediate_size_per_partition
+        block_m = 32
+        # Sort with unit weights so GEMM2 returns unweighted route rows. vLLM's
+        # normal finalizer then applies router weights in stable top-k order and
+        # remains available to a fused post-GEMM2 consumer.
+        # moe_sorting does not accept vLLM's -1 graph-padding expert id. Route
+        # those zero-weight rows through expert 0; route_major_moe_output keeps
+        # them masked from finalization with the original topk_ids.
+        safe_topk_ids = topk_ids.to(torch.int32).clamp_min(0)
+        unit_weights = torch.ones_like(topk_weights, dtype=torch.float32)
+        sorted_ids, sorted_weights, sorted_experts, cumsum, _ = moe_sorting(
+            safe_topk_ids,
+            unit_weights,
+            num_experts,
+            hidden,
+            hidden_states.dtype,
+            block_m,
+        )
+        self._flydsl_routing_buffers = (
+            safe_topk_ids,
+            unit_weights,
+            sorted_ids,
+            sorted_weights,
+            sorted_experts,
+            cumsum,
+        )
+        sorted_rows = sorted_experts.numel() * block_m
+        intermediate_out = _resize_cache(workspace13, (sorted_rows, intermediate))
+        routes = _resize_cache(workspace2, (num_tokens, topk, hidden))
+        assert self.w1_scale is not None and self.w2_scale is not None
+        limit = self.moe_config.activation_clamped_relu2_limit
+        assert limit is not None and limit > 0
+        flydsl_a16w4_gemm1(
+            a_bf16=hidden_states,
+            w1_u8=w1,
+            w1_scale_u8=self.w1_scale,
+            sorted_expert_ids=sorted_experts,
+            cumsum_tensor=cumsum.to(torch.int32),
+            m_indices=sorted_ids,
+            inter_sorted_bf16=intermediate_out,
+            n_tokens=num_tokens,
+            NE=num_experts,
+            D_HIDDEN=hidden,
+            D_INTER=intermediate,
+            topk=topk,
+            tile_m=block_m,
+            tile_n=128,
+            tile_k=256,
+            act="clamped_relu2",
+            swiglu_limit=float(limit),
+            w_dtype="fp4",
+            w_layout="standard",
+        )
+        flydsl_a16w4_gemm2(
+            inter_sorted_bf16=intermediate_out,
+            w2_u8=w2,
+            w2_scale_u8=self.w2_scale,
+            sorted_expert_ids=sorted_experts,
+            cumsum_tensor=cumsum.to(torch.int32),
+            sorted_token_ids=sorted_ids,
+            sorted_weights=sorted_weights,
+            flat_out=routes,
+            M_logical=num_tokens,
+            max_sorted=sorted_rows,
+            NE=num_experts,
+            D_HIDDEN=hidden,
+            D_INTER=intermediate,
+            topk=topk,
+            tile_m=block_m,
+            tile_n=256,
+            tile_k=128,
+            w_dtype="fp4",
+            epilog="reduce",
+        )
+        unfinalized = route_major_moe_output(
+            routes, topk_weights, topk_ids, expert_map=None
+        )
+        if self._uses_post_gemm2_hook(num_tokens):
+            self._run_post_gemm2_hook(unfinalized, output)
+        else:
+            output.copy_((routes.float() * topk_weights[..., None]).sum(dim=1))
