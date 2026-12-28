@@ -4574,6 +4574,35 @@ def test_weight_only_emulation_does_not_require_quark(monkeypatch: pytest.Monkey
     assert reason == "activation emulation requires amd-quark package"
 
 
+def test_weight_only_emulation_validation_uses_bf16_activation_key(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Fail-closed validation must preserve weight-only fallback selection."""
+    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+    from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
+        OCP_MXQuantizationEmulationTritonExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+
+    seen = []
+
+    def check(cls, config, weight_key, activation_key, activation_format):
+        seen.append(activation_key)
+        return True, None
+
+    monkeypatch.setattr(
+        OCP_MXQuantizationEmulationTritonExperts,
+        "is_supported_config",
+        check,
+    )
+    mxfp4_oracle._validate_mxfp4_experts_config(
+        OCP_MXQuantizationEmulationTritonExperts,
+        type("Config", (), {"activation_format": object()})(),
+        Mxfp4MoeBackend.EMULATION,
+    )
+    assert seen == [None]
+
+
 @pytest.mark.skipif(
     not (ROCM_GFX942 and is_aiter_found_and_supported()),
     reason="aiter W4A16 experts need gfx942 with aiter",

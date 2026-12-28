@@ -2105,6 +2105,12 @@ def _mxfp4_quant_keys_for_experts(
     experts_cls: type[mk.FusedMoEExperts],
     mxfp4_backend: Mxfp4MoeBackend,
 ) -> tuple[QuantKey | None, QuantKey | None]:
+    # EMULATION accepts multiple activation schemes and reports all of them as
+    # supported. Backend selection already validated the requested activation;
+    # do not let this later fail-closed check accidentally pick the first
+    # candidate (W4A4) when the selected fallback is weight-only W4A16.
+    if mxfp4_backend == Mxfp4MoeBackend.EMULATION:
+        return kMxfp4Static, _backend_activation_key(mxfp4_backend)
     for weight_key, activation_key in _MXFP4_SCHEME_CANDIDATES:
         if experts_cls._supports_quant_scheme(weight_key, activation_key):
             return weight_key, activation_key
