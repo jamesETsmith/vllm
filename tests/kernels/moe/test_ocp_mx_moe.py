@@ -4823,11 +4823,11 @@ def test_aiter_w4a16_experts_match_emulation(
                 routing_tables=None,
             )
 
-    def apply(kernel, ids=topk_ids):
+    def apply(kernel, ids=topk_ids, weights=(w13, w2)):
         return kernel.apply(
             hidden_states=hidden_states,
-            w1=w13,
-            w2=w2,
+            w1=weights[0],
+            w2=weights[1],
             topk_weights=topk_weights,
             topk_ids=ids,
             activation=act,
@@ -4842,19 +4842,30 @@ def test_aiter_w4a16_experts_match_emulation(
     kernel = make_kernel(
         AiterW4A16Experts, Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED
     )
-    apply(kernel)  # compile outside the sync check
+    aiter_weights = (w13, w2)
+    if act == MoEActivation.CLAMPED_RELU2_NO_MUL and expert_map is None:
+        layer = types.SimpleNamespace(moe_config=kernel.fused_experts.moe_config)
+        prepared = AiterW4A16Experts.prepare_mxfp4_weights(
+            layer, w13, w2, w13_scale, w2_scale, None, None, None
+        )
+        aiter_weights = prepared[:2]
+        kernel.fused_experts.quant_config._w1.scale = prepared[2]
+        kernel.fused_experts.quant_config._w2.scale = prepared[3]
+    apply(kernel, weights=aiter_weights)  # compile outside the sync check
     torch.cuda.set_sync_debug_mode("error")
     try:
-        out = apply(kernel)
+        out = apply(kernel, weights=aiter_weights)
     finally:
         torch.cuda.set_sync_debug_mode(0)
 
     def rel_err(actual: torch.Tensor) -> torch.Tensor:
         return (actual.float() - reference.float()).norm() / reference.float().norm()
 
-    # Like emulation, GEMM2 weights the routes before rounding to bf16, so
-    # only GEMM summation order differs.
-    assert rel_err(out) < 1e-3, rel_err(out)
+    # FlyDSL and Triton use different MXFP4 GEMM accumulation orders. The
+    # independent dequantized-PyTorch test below uses the same aggregate 5e-3
+    # bound for the clamped path; ordinary ReLU² retains the tighter bound.
+    tolerance = 5e-3 if act == MoEActivation.CLAMPED_RELU2_NO_MUL else 1e-3
+    assert rel_err(out) < tolerance, rel_err(out)
 
     routes_seen = []
 
@@ -4868,7 +4879,7 @@ def test_aiter_w4a16_experts_match_emulation(
     kernel.fused_experts.post_gemm2_hook = weighted_sum
     # The hook gets GEMM2 rows already rounded to bf16, about one bf16
     # rounding from emulation; a wrong route or layout is an O(1) error.
-    hook_out = apply(kernel)
+    hook_out = apply(kernel, weights=aiter_weights)
     assert rel_err(hook_out) < 1e-2, rel_err(hook_out)
     num_local_routes = (
         topk_ids.numel()
@@ -4882,11 +4893,13 @@ def test_aiter_w4a16_experts_match_emulation(
     static_ids = topk_ids.clone()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        graph_out = apply(kernel, static_ids)
+        graph_out = apply(kernel, static_ids, aiter_weights)
     replay_ids = (topk_ids * 7 + 3) % num_experts
     static_ids.copy_(replay_ids)
     graph.replay()
-    torch.testing.assert_close(graph_out, apply(kernel, replay_ids), atol=0, rtol=0)
+    torch.testing.assert_close(
+        graph_out, apply(kernel, replay_ids, aiter_weights), atol=0, rtol=0
+    )
 
 
 @pytest.mark.skipif(
