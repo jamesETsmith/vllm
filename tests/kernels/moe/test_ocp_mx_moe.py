@@ -4542,9 +4542,11 @@ def test_weight_only_emulation_does_not_require_quark(monkeypatch: pytest.Monkey
     from vllm.model_executor.layers.fused_moe import FusedMoEConfig
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import (
-        FusedMoEActivationFormat,
         FusedMoEParallelConfig,
         RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEActivationFormat,
     )
     from vllm.model_executor.layers.fused_moe.experts import ocp_mx_emulation_moe
     from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
