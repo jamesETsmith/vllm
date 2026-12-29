@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Numerics and HIP graph coverage for the NemoChonk gfx950 sparse path."""
+"""Numerics and HIP graph coverage for the NemoChonk ROCm sparse path."""
 
 import pytest
 import torch
@@ -27,20 +27,22 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 
 
 @pytest.fixture(autouse=True)
-def require_gfx950():
+def require_supported_rocm():
     if not current_platform.is_rocm():
         pytest.skip("requires ROCm")
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-    if not on_gfx950():
-        pytest.skip("requires gfx950")
+    if not (on_gfx950() or on_gfx942()):
+        pytest.skip("requires gfx942 or gfx950")
 
 
 def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.Tensor]:
     f = x.float()
-    scale = ((f.abs().amax(dim=-1).clamp_min(floor) / 448).log2().ceil()).exp2()
+    dtype = current_platform.fp8_dtype()
+    fp8_max = torch.finfo(dtype).max
+    scale = ((f.abs().amax(dim=-1).clamp_min(floor) / fp8_max).log2().ceil()).exp2()
     inv = torch.where(scale > 0, scale.reciprocal(), 0)
-    fp8 = (f * inv.unsqueeze(-1)).clamp(-448, 448).to(torch.float8_e4m3fn)
+    fp8 = (f * inv.unsqueeze(-1)).clamp(-fp8_max, fp8_max).to(dtype)
     return fp8, scale
 
 
@@ -62,7 +64,7 @@ def test_sparse_mqa_packed_rows(heads: int, splits: int, fp8: bool):
         write_fp8_rows(k, v, cache, slots, scale_floor=2**-10)
         values, scales = _fp8_reference(
             torch.cat((k[:-1], v[:-1]), dim=-1).reshape(-1, 4, 128),
-            448 * 2**-10,
+            torch.finfo(current_platform.fp8_dtype()).max * 2**-10,
         )
         torch.testing.assert_close(
             cache[..., :512].reshape(-1, 4, 128), values.view(torch.uint8)

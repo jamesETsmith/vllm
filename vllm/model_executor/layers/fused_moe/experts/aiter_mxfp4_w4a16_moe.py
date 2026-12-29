@@ -743,7 +743,10 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         # Gated MXFP4 models keep their current backend until validated here.
-        return activation == MoEActivation.RELU2_NO_MUL
+        return activation in (
+            MoEActivation.RELU2_NO_MUL,
+            MoEActivation.CLAMPED_RELU2_NO_MUL,
+        )
 
     @staticmethod
     def _supports_parallel_config(

@@ -24,7 +24,8 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
-from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import _pow2_scale
+from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import _quantize_e4m3
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
@@ -142,6 +143,7 @@ def _quantize_q(
     HEADS: tl.constexpr,
     PADDED: tl.constexpr,
     DIM: tl.constexpr,
+    IS_FNUZ: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
@@ -151,12 +153,11 @@ def _quantize_q(
         head < HEADS,
         0,
     ).to(tl.float32)
-    s, inv = _pow2_scale(tl.max(tl.abs(vals), 0), amax_floor, 448.0)
-    quant = tl.clamp(vals * inv, -448.0, 448.0).to(tl.float8e4nv)
+    quant, scale = _quantize_e4m3(vals, amax_floor, IS_FNUZ)
     w = tl.load(weights + token * weight_stride + head, head < HEADS, 0).to(tl.float32)
     row = token * PADDED + head
     tl.store(q_out + row * DIM + cols, quant)
-    tl.store(weight_out + row, w * (s * weight_scale))
+    tl.store(weight_out + row, w * (scale * weight_scale))
 
 
 def _indexer_q_quant_scale(
@@ -184,6 +185,7 @@ def _indexer_q_quant_scale(
             HEADS=q.shape[1],
             PADDED=padded_heads,
             DIM=_INDEX_HEAD_DIM,
+            IS_FNUZ=current_platform.is_fp8_fnuz(),
             num_warps=1,
         )
     return q_fp8, scaled
@@ -197,7 +199,9 @@ def _indexer_q_quant_scale_fake(
     amax_floor: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return (
-        q.new_empty((q.shape[0], padded_heads, q.shape[2]), dtype=torch.float8_e4m3fn),
+        q.new_empty(
+            (q.shape[0], padded_heads, q.shape[2]), dtype=current_platform.fp8_dtype()
+        ),
         q.new_empty((q.shape[0], padded_heads), dtype=torch.float32),
     )
 
@@ -213,6 +217,7 @@ def _cache_indexer_k(
     PAGE_SIZE: tl.constexpr,
     DIM: tl.constexpr,
     FP8: tl.constexpr,
+    IS_FNUZ: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots + token).to(tl.int64)
@@ -224,8 +229,7 @@ def _cache_indexer_k(
     vals = tl.load(k + token * k_stride + cols)
     if FP8:
         vals = vals.to(tl.float32)
-        scale, inv = _pow2_scale(tl.max(tl.abs(vals), 0), amax_floor, 448.0)
-        quant = tl.clamp(vals * inv, -448.0, 448.0).to(tl.float8e4nv)
+        quant, scale = _quantize_e4m3(vals, amax_floor, IS_FNUZ)
         tl.store(block + pos * DIM + cols, quant.to(tl.uint8, bitcast=True))
         scale_ptr = (block + PAGE_SIZE * DIM).to(tl.pointer_type(tl.float32))
         tl.store(scale_ptr + pos, scale)
@@ -255,6 +259,7 @@ def _write_indexer_k(
             PAGE_SIZE=cache.shape[1],
             DIM=dim,
             FP8=fp8,
+            IS_FNUZ=current_platform.is_fp8_fnuz(),
             num_warps=1,
         )
 

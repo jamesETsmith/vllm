@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""gfx950 sparse attention over selected BF16 or E4M3 [K | V] rows."""
+"""ROCm sparse attention over selected BF16 or E4M3 [K | V] rows."""
 
 import torch
 
@@ -9,6 +9,7 @@ from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
     GROUP_SIZE,
     HEAD_SIZE,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 from vllm.utils.platform_utils import num_compute_units
 
@@ -20,15 +21,21 @@ _LN2 = tl.constexpr(LOGE2)
 
 
 @triton.jit
-def _read_half(cache, scale_ptr, row, cols, valid, V: tl.constexpr, FP8: tl.constexpr):
+def _read_half(
+    cache,
+    scale_ptr,
+    row,
+    cols,
+    valid,
+    V: tl.constexpr,
+    FP8: tl.constexpr,
+    IS_FNUZ: tl.constexpr,
+):
     part = _D if V else 0
     addr = cache + row[:, None] + part + cols[None, :]
     if FP8:
-        x = (
-            tl.load(addr, valid[:, None], 0)
-            .to(tl.float8e4nv, bitcast=True)
-            .to(tl.float32)
-        )
+        fp8_ty: tl.constexpr = tl.float8e4b8 if IS_FNUZ else tl.float8e4nv
+        x = tl.load(addr, valid[:, None], 0).to(fp8_ty, bitcast=True).to(tl.float32)
         scale = tl.load(
             scale_ptr.to(tl.pointer_type(tl.float32))
             + row[:, None] // 4
@@ -64,6 +71,7 @@ def _sparse_mqa(
     topk,
     scale_log2,
     FP8: tl.constexpr,
+    IS_FNUZ: tl.constexpr,
     HAS_COUNTS: tl.constexpr,
     SPLITS: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -92,7 +100,7 @@ def _sparse_mqa(
         rows = tl.load(indices + token * index_stride + offs, offs < hi, -1)
         valid = (rows >= 0) & (rows < num_rows)
         row = rows.to(tl.int64) * row_stride
-        k = _read_half(cache, scale_ptr, row, cols, valid, False, FP8)
+        k = _read_half(cache, scale_ptr, row, cols, valid, False, FP8, IS_FNUZ)
         logits = tl.dot(query, tl.trans(k)) * scale_log2
         mask = head_mask[:, None] & valid[None, :]
         logits = tl.where(mask, logits, -float("inf"))
@@ -100,7 +108,7 @@ def _sparse_mqa(
         safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
         rescale = tl.exp2(max_logit - safe_max)
         probs = tl.where(mask, tl.exp2(logits - safe_max[:, None]), 0.0)
-        v = _read_half(cache, scale_ptr, row, cols, valid, True, FP8)
+        v = _read_half(cache, scale_ptr, row, cols, valid, True, FP8, IS_FNUZ)
         acc = acc * rescale[:, None] + tl.dot(probs.to(tl.bfloat16), v)
         total = total * rescale + tl.sum(probs, 1)
         max_logit = next_max
@@ -166,7 +174,7 @@ def _run_sparse_mqa(
     fp8: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if attn_sink is not None:
-        raise NotImplementedError("gfx950 sparse MQA does not support attention sinks")
+        raise NotImplementedError("AMD sparse MQA does not support attention sinks")
     assert q.ndim == 3 and q.dtype == torch.bfloat16 and q.shape[-1] == HEAD_SIZE
     assert q.stride(-1) == 1
     tokens, heads, _ = q.shape
@@ -220,6 +228,7 @@ def _run_sparse_mqa(
         topk,
         sm_scale * LOG2E,
         FP8=fp8,
+        IS_FNUZ=current_platform.is_fp8_fnuz(),
         HAS_COUNTS=topk_length is not None,
         SPLITS=num_splits,
         BLOCK_H=_BLOCK_H,

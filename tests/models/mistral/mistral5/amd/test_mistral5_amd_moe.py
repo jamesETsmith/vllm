@@ -53,12 +53,30 @@ def _clamped_moe_config(*, hidden=96, intermediate=96):
 
 @pytest.fixture
 def mock_gfx950(monkeypatch):
+    from vllm.platforms import rocm
+
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(rocm, "on_gfx950", lambda: True)
     monkeypatch.setattr(
         RocmTritonMxfp4Mxfp8Experts,
         "_supports_current_device",
         staticmethod(lambda: True),
     )
+
+
+def test_gfx942_selects_aiter_w4a16_for_clamped_relu2():
+    if not current_platform.is_rocm():
+        pytest.skip("requires ROCm")
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx942
+
+    if not on_gfx942() or not rocm_aiter_ops.is_fused_moe_enabled():
+        pytest.skip("requires gfx942 and AITER MoE")
+
+    method = MistralMxfp4Mxfp8MoEMethod(
+        _clamped_moe_config(hidden=1536, intermediate=1792)
+    )
+    assert method.mxfp4_backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED
 
 
 @pytest.mark.parametrize("backend", ["auto", "triton"])

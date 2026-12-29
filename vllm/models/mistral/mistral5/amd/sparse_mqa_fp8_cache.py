@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Sparse MQA cache writes on gfx950: BF16 or OCP E4M3 with FP32 scales."""
+"""ROCm sparse MQA cache writes: BF16 or native E4M3 with FP32 scales."""
 
 import math
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 FP8_ROW_BYTES = 528
@@ -26,6 +27,14 @@ def _pow2_scale(amax, floor, FP8_MAX: tl.constexpr):
 
 
 @triton.jit
+def _quantize_e4m3(x, amax_floor, IS_FNUZ: tl.constexpr):
+    fp8_max: tl.constexpr = 240.0 if IS_FNUZ else 448.0
+    fp8_ty: tl.constexpr = tl.float8e4b8 if IS_FNUZ else tl.float8e4nv
+    scale, inv = _pow2_scale(tl.max(tl.abs(x), 0), amax_floor, fp8_max)
+    return tl.clamp(x * inv, -fp8_max, fp8_max).to(fp8_ty), scale
+
+
+@triton.jit
 def _write_rows(
     key,
     value,
@@ -37,6 +46,7 @@ def _write_rows(
     amax_floor,
     PAGE_SIZE: tl.constexpr,
     FP8: tl.constexpr,
+    IS_FNUZ: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots + token).to(tl.int64)
@@ -54,8 +64,7 @@ def _write_rows(
             else:
                 src = value + token * value_stride
             x = tl.load(src + group % 2 * _GROUP + cols).to(tl.float32)
-            scale, inv = _pow2_scale(tl.max(tl.abs(x), 0), amax_floor, 448.0)
-            q = tl.clamp(x * inv, -448.0, 448.0).to(tl.float8e4nv)
+            q, scale = _quantize_e4m3(x, amax_floor, IS_FNUZ)
             tl.store(row + group * _GROUP + cols, q.to(tl.uint8, bitcast=True))
             tl.store(scale_ptr + group, scale)
     else:
@@ -83,6 +92,7 @@ def _write_cache(
     num_tokens = slot_mapping.numel()
     assert num_tokens <= min(key.shape[0], value.shape[0])
     if num_tokens:
+        is_fnuz = current_platform.is_fp8_fnuz()
         _write_rows[(num_tokens,)](
             key,
             value,
@@ -91,9 +101,10 @@ def _write_cache(
             key.stride(0),
             value.stride(0),
             cache.stride(0),
-            scale_floor * 448.0,
+            scale_floor * (240.0 if is_fnuz else 448.0),
             PAGE_SIZE=cache.shape[1],
             FP8=fp8,
+            IS_FNUZ=is_fnuz,
             num_warps=1,
         )
 

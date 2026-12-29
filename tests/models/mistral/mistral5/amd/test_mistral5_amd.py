@@ -27,7 +27,9 @@ from vllm.platforms import current_platform
 @pytest.fixture
 def rocm_mistral5_config(monkeypatch):
     monkeypatch.setitem(
-        sys.modules, "vllm.platforms.rocm", SimpleNamespace(on_gfx950=lambda: True)
+        sys.modules,
+        "vllm.platforms.rocm",
+        SimpleNamespace(on_gfx942=lambda: False, on_gfx950=lambda: True),
     )
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
