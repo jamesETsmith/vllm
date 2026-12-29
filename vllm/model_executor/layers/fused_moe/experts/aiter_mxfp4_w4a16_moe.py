@@ -31,7 +31,37 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
 )
-from vllm.triton_utils import triton
+from vllm.triton_utils import tl, triton
+
+# (hidden, intermediate, experts, top-k) -> (stage1 N/K, stage2 N/K).
+# Keep the validated configuration as the fallback until measured overrides
+# are available. Routing and both GEMMs deliberately retain the same M tile.
+_FLYDSL_RELU2_TILES: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
+    (1536, 7168, 512, 10): (128, 256, 256, 128),
+}
+
+
+@triton.jit
+def _finalize_flydsl_routes(
+    routes,
+    weights,
+    ids,
+    output,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    acc = tl.full((BLOCK,), 0, tl.float32)
+    for k in tl.static_range(TOPK):
+        route = token * TOPK + k
+        valid = tl.load(ids + route) >= 0
+        value = tl.load(routes + route * H + col, (col < H) & valid, 0)
+        weight = tl.load(weights + route, valid, 0).to(tl.float32)
+        acc = acc + value.to(tl.float32) * weight
+    tl.store(output + token * H + col, acc, col < H)
+
 
 __all__ = [
     "AiterW4A16Experts",
@@ -1009,6 +1039,9 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
         assert self.w1_scale is not None and self.w2_scale is not None
         limit = self.moe_config.activation_clamped_relu2_limit
         assert limit is not None and limit > 0
+        n1, k1, n2, k2 = _FLYDSL_RELU2_TILES.get(
+            (hidden, intermediate, num_experts, topk), (128, 256, 256, 128)
+        )
         flydsl_a16w4_gemm1(
             a_bf16=hidden_states,
             w1_u8=w1,
@@ -1023,8 +1056,8 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
             D_INTER=intermediate,
             topk=topk,
             tile_m=block_m,
-            tile_n=128,
-            tile_k=256,
+            tile_n=n1,
+            tile_k=k1,
             act="clamped_relu2",
             swiglu_limit=float(limit),
             w_dtype="fp4",
@@ -1046,8 +1079,8 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
             D_INTER=intermediate,
             topk=topk,
             tile_m=block_m,
-            tile_n=256,
-            tile_k=128,
+            tile_n=n2,
+            tile_k=k2,
             w_dtype="fp4",
             epilog="reduce",
         )
@@ -1057,4 +1090,13 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
         if self._uses_post_gemm2_hook(num_tokens):
             self._run_post_gemm2_hook(unfinalized, output)
         else:
-            output.copy_((routes.float() * topk_weights[..., None]).sum(dim=1))
+            _finalize_flydsl_routes[(num_tokens, triton.cdiv(hidden, 128))](
+                routes,
+                topk_weights.contiguous(),
+                topk_ids.contiguous(),
+                output,
+                hidden,
+                topk,
+                128,
+                enable_fp_fusion=False,
+            )
