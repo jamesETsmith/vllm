@@ -1679,7 +1679,20 @@ def rocm_aiter_sparse_attn_indexer(
     has_prefill = layer_attn_metadata.num_prefills > 0
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
     pcp_partitioned = layer_attn_metadata.pcp_partitioned
-    topk_indices_buffer[: hidden_states.shape[0]] = -1
+    decode_metadata = layer_attn_metadata.decode
+    selective_decode_fill = (
+        has_decode
+        and not pcp_partitioned
+        and dcp_world_size == 1
+        and decode_metadata is not None
+        and not decode_metadata.requires_padding
+    )
+    if selective_decode_fill:
+        # Decode top-k writes every earlier slot, including -1 past short rows.
+        logger.info_once("AMD sparse indexer skips redundant decode top-k fill rows.")
+        topk_indices_buffer[num_decode_tokens : hidden_states.shape[0]] = -1
+    else:
+        topk_indices_buffer[: hidden_states.shape[0]] = -1
 
     # during speculative decoding, k may be padded to the CUDA graph batch
     # size while slot_mapping only covers actual tokens.

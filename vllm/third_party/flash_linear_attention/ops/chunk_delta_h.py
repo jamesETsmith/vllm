@@ -11,12 +11,15 @@
 import torch
 
 from vllm import envs
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
 from .utils import FLA_CHUNK_SIZE, use_cdna3_launchers, use_cuda_graph
+
+logger = init_logger(__name__)
 
 NUM_WARPS = [2, 4, 8, 16]
 # Triton's AMD backend fails to lower this kernel with num_stages=4.
@@ -408,9 +411,19 @@ def chunk_gated_delta_rule_fwd_h(
         BT=BT,
         USE_EXP2=use_exp2,
     )
-    if use_cdna3_launchers:
+    use_cdna_launcher = use_cdna3_launchers
+    if (
+        not use_cdna_launcher
+        and not envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_rocm()
+    ):
+        from vllm.platforms.rocm import on_gfx950
+
+        use_cdna_launcher = on_gfx950()
+    if use_cdna_launcher:
         from .cdna3 import chunk_gated_delta_rule_fwd_h_cdna3
 
+        logger.info_once("GDP prefill uses the CDNA smaller-BV launcher.")
         chunk_gated_delta_rule_fwd_h_cdna3(grid, args, num_seq_heads=N * H)
     else:
         chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](**args)
