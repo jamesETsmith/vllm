@@ -817,13 +817,14 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
         if activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
-            # moe_sorting emits one sentinel block per expert plus enough
-            # blocks for every route. GEMM1 writes expert-sorted activations;
-            # GEMM2 writes one route-major row for deterministic finalization.
+            # Every live block consumes at least one route. Match the
+            # route-bounded launch grid in _apply_flydsl_clamped_relu2.
             block_m = 32
+            routes = M * topk
             sorted_rows = (
-                local_num_experts + (M * topk + block_m - 1) // block_m
-            ) * block_m
+                min(routes, local_num_experts + (routes + block_m - 1) // block_m)
+                * block_m
+            )
             return (sorted_rows, N), (M * topk, K), (M, K)
         # The Triton fallback allocates GEMM1; workspace2 holds its activation.
         return (0, 0), (M * topk, self.adjust_N_for_activation(N, activation)), (M, K)
@@ -998,6 +999,10 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
             sorted_experts,
             cumsum,
         )
+        # Each live M block contains at least one route, even when every
+        # route targets a different expert. Keep the sorter's full allocation,
+        # but cap both GEMM launch grids without reading a device scalar.
+        sorted_experts = sorted_experts[: num_tokens * topk]
         sorted_rows = sorted_experts.numel() * block_m
         intermediate_out = _resize_cache(workspace13, (sorted_rows, intermediate))
         routes = _resize_cache(workspace2, (num_tokens, topk, hidden))
