@@ -717,6 +717,17 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
         self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
         self._identity_expert_map: torch.Tensor | None = None
 
+    kept_constants = ("_identity_expert_map",)
+
+    def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
+        # TP without an expert map passes this tensor to AITER routing.
+        # Create it before graph capture and retain it on the layer when
+        # post-load processing replaces the experts object.
+        self._local_expert_map(
+            None, self.moe_config.num_experts, layer.w13_weight.device
+        )
+        super().keep_constants(layer, prefix)
+
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard

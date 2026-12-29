@@ -56,6 +56,7 @@ def mock_gfx950(monkeypatch):
     from vllm.platforms import rocm
 
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(rocm, "on_gfx942", lambda: False)
     monkeypatch.setattr(rocm, "on_gfx950", lambda: True)
     monkeypatch.setattr(
         RocmTritonMxfp4Mxfp8Experts,
@@ -77,6 +78,36 @@ def test_gfx942_selects_aiter_w4a16_for_clamped_relu2():
         _clamped_moe_config(hidden=1536, intermediate=1792)
     )
     assert method.mxfp4_backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED
+
+
+def test_aiter_w4a16_keeps_routing_map_across_experts_rebuild():
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+        AiterW4A16Experts,
+    )
+
+    layer = torch.nn.Module()
+    layer.w13_weight = torch.empty(0)
+    moe = _clamped_moe_config()
+    scale = torch.empty(0, dtype=torch.uint8)
+    quant = make_mxfp4_moe_quant_config(
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED, scale, scale
+    )
+    assert quant is not None
+    original = AiterW4A16Experts(moe, quant)
+    original.keep_constants(layer)
+    original_map = original._local_expert_map(
+        None, moe.num_experts, torch.device("cpu")
+    )
+    address = original_map.data_ptr()
+    del original, original_map
+
+    rebuilt = AiterW4A16Experts(moe, quant)
+    rebuilt.keep_constants(layer)
+    new_map = rebuilt._local_expert_map(None, moe.num_experts, torch.device("cpu"))
+    assert new_map.data_ptr() == address
+    torch.testing.assert_close(
+        new_map, torch.arange(moe.num_experts, dtype=torch.int32)
+    )
 
 
 @pytest.mark.parametrize("backend", ["auto", "triton"])
