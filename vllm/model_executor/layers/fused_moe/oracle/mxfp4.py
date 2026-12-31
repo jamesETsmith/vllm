@@ -881,7 +881,8 @@ def select_mxfp4_moe_backend(
             activation backends as a fallback.
             Use kFp8StaticTensorSym for W4A8 scheme.
         prefer_native_bf16: Try native BF16 kernels before emulation for
-            checkpoint-default MXFP4 activations in non-strict auto selection.
+            checkpoint-default MXFP4 or clamped-ReLU2 MXFP8 activations in
+            non-strict auto selection.
 
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
@@ -939,12 +940,23 @@ def select_mxfp4_moe_backend(
         raise last_error
 
     # Select kernels in order of backend.
-    AVAILABLE_BACKENDS = _filter_by_activation(
-        _get_priority_backends_for_gpt_oss(), requested_activation_key
-    )
+    priority = _get_priority_backends_for_gpt_oss()
     if (
         prefer_native_bf16
-        and requested_activation_key == kMxfp4Dynamic
+        and current_platform.is_rocm()
+        and config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+    ):
+        priority.append(Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED)
+    AVAILABLE_BACKENDS = _filter_by_activation(priority, requested_activation_key)
+    if (
+        prefer_native_bf16
+        and (
+            requested_activation_key == kMxfp4Dynamic
+            or (
+                requested_activation_key == kMxfp8Dynamic
+                and config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+            )
+        )
         and not envs.VLLM_STRICT_QUANT_SCHEME
         and not _user_moe_activation_override_is_set()
     ):

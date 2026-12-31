@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk imp
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualReadout
 
@@ -177,6 +178,7 @@ class MistralLatentMoE(nn.Module):
             custom_routing_function=custom_router,
             activation=MoEActivation.CLAMPED_RELU2_NO_MUL.value,
             activation_clamped_relu2_limit=clamp_scale,
+            qat_activation_key=kMxfp8Dynamic,
             ckpt_names=("w1", "w2", None),
             routed_scale_mode=RoutedScaleMode.ROUTER,
             router_logits_dtype=torch.float32,

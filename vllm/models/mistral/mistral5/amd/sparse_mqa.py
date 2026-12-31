@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mistral 5 sparse MQA layer and paged attention backend for gfx950."""
+"""Mistral 5 sparse MQA layer and paged attention backend for ROCm."""
 
 from dataclasses import dataclass, replace
 from typing import ClassVar, Protocol, cast
@@ -102,9 +102,12 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return current_platform.is_rocm() and (capability.major, capability.minor) == (
-            9,
-            5,
+        return current_platform.is_rocm() and (
+            capability.major,
+            capability.minor,
+        ) in (
+            (9, 4),
+            (9, 5),
         )
 
     @classmethod
@@ -187,11 +190,11 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         kv_sharing_target_layer_name: str | None = None,
     ) -> None:
         if not current_platform.is_rocm():
-            raise NotImplementedError("AMD sparse MQA requires gfx950")
-        from vllm.platforms.rocm import on_gfx950
+            raise NotImplementedError("AMD sparse MQA requires gfx942 or gfx950")
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-        if not on_gfx950():
-            raise NotImplementedError("AMD sparse MQA requires gfx950")
+        if not (on_gfx950() or on_gfx942()):
+            raise NotImplementedError("AMD sparse MQA requires gfx942 or gfx950")
         if alibi_slopes is not None or sliding_window is not None or logits_soft_cap:
             raise NotImplementedError("AMD sparse MQA requires unmodified logits")
         if attn_type != AttentionType.DECODER or self.pcp_world_size > 1:

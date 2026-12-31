@@ -102,8 +102,12 @@ class MistralMxfp4Mxfp8MoEMethod(Mxfp4MoEMethod):
         super().__init__(moe, activation_key=kMxfp8Dynamic)
 
     def _select_backend(self):
+        from vllm.platforms.rocm import on_gfx942
+
         backend, experts = select_mxfp4_moe_backend(
-            self.moe, activation_key=kMxfp8Dynamic
+            self.moe,
+            activation_key=kMxfp8Dynamic,
+            prefer_native_bf16=on_gfx942(),
         )
         # The shared MXFP4 emulation method doesn't execute MXFP8 activations.
         if backend == Mxfp4MoeBackend.EMULATION:
